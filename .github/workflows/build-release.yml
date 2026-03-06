@@ -1,0 +1,195 @@
+name: Build and Release Cashewnut
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  NODE_OPTIONS: "--max-old-space-size=8192"
+  VSCODE_ARCH: x64
+
+jobs:
+  build:
+    name: Build Cashewnut (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get version from package.json
+        id: version
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json | ConvertFrom-Json
+          $version = $pkg.version
+          echo "VERSION=$version" >> $env:GITHUB_OUTPUT
+
+          # Check if tag already exists
+          $tagExists = git tag -l "v$version" 2>$null
+          if ($tagExists) {
+            # Auto-increment: find the highest patch for this version
+            $existing = git tag -l "v${version}.*" 2>$null
+            if ($existing) {
+              $maxPatch = ($existing | ForEach-Object { [int]($_ -replace "v${version}\.", "") } | Measure-Object -Maximum).Maximum
+              $newPatch = $maxPatch + 1
+            } else {
+              $newPatch = 1
+            }
+            $releaseVersion = "${version}.${newPatch}"
+          } else {
+            $releaseVersion = $version
+          }
+          echo "RELEASE_VERSION=$releaseVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "Build version: $version, Release version: $releaseVersion"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache node_modules
+        uses: actions/cache@v4
+        id: cache-node-modules
+        with:
+          path: node_modules
+          key: node-modules-win32-x64-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-win32-x64-
+
+      - name: Install dependencies
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: npm install
+
+      - name: Download Electron
+        shell: pwsh
+        run: npm run electron
+
+      - name: Compile build
+        shell: pwsh
+        run: npm run gulp -- compile-build-without-mangling
+
+      - name: Compile extensions
+        shell: pwsh
+        run: npm run gulp -- compile-extensions-build
+
+      - name: Download built-in extensions
+        shell: pwsh
+        continue-on-error: true
+        run: npm run download-builtin-extensions
+
+      - name: Package Windows x64
+        shell: pwsh
+        run: npm run gulp -- vscode-win32-x64
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          $buildDir = Join-Path (Split-Path $env:GITHUB_WORKSPACE -Parent) "VSCode-win32-x64"
+          if (-not (Test-Path $buildDir)) {
+            Write-Error "Build output not found at: $buildDir"
+            exit 1
+          }
+          $exePath = Join-Path $buildDir "Cashewnut.exe"
+          if (-not (Test-Path $exePath)) {
+            # Fallback: check for Code - OSS.exe or other names
+            $exeFiles = Get-ChildItem $buildDir -Filter "*.exe" | Select-Object -First 5
+            Write-Host "EXE files found: $($exeFiles.Name -join ', ')"
+          } else {
+            Write-Host "Found Cashewnut.exe at: $exePath"
+          }
+          $size = (Get-ChildItem $buildDir -Recurse | Measure-Object -Property Length -Sum).Sum / 1MB
+          Write-Host "Build size: $([math]::Round($size, 2)) MB"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $url = "https://jrsoftware.org/download.php/is.exe"
+          $installer = "$env:TEMP\innosetup.exe"
+          Write-Host "Downloading Inno Setup..."
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          Write-Host "Installing Inno Setup..."
+          Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=C:\InnoSetup6" -Wait -NoNewWindow
+          echo "C:\InnoSetup6" >> $env:GITHUB_PATH
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $buildDir = Join-Path (Split-Path $env:GITHUB_WORKSPACE -Parent) "VSCode-win32-x64"
+          $repoDir = $env:GITHUB_WORKSPACE
+          $outputDir = Join-Path $env:GITHUB_WORKSPACE ".build\installer"
+          $version = "${{ steps.version.outputs.RELEASE_VERSION }}"
+          $issPath = Join-Path $repoDir "build\cashewnut\cashewnut.iss"
+
+          New-Item -Path $outputDir -ItemType Directory -Force | Out-Null
+
+          Write-Host "Building installer..."
+          Write-Host "  SourceDir: $buildDir"
+          Write-Host "  RepoDir:   $repoDir"
+          Write-Host "  OutputDir: $outputDir"
+          Write-Host "  Version:   $version"
+
+          & "C:\InnoSetup6\ISCC.exe" `
+            "/DSourceDir=$buildDir" `
+            "/DRepoDir=$repoDir" `
+            "/DOutputDir=$outputDir" `
+            "/DAppVersion=$version" `
+            "$issPath"
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Inno Setup compilation failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+
+          $installer = Get-ChildItem $outputDir -Filter "CashewnutSetup-*.exe" | Select-Object -First 1
+          if ($installer) {
+            Write-Host "Installer created: $($installer.FullName) ($([math]::Round($installer.Length / 1MB, 2)) MB)"
+          } else {
+            Write-Error "Installer file not found in $outputDir"
+            exit 1
+          }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CashewnutSetup-${{ steps.version.outputs.RELEASE_VERSION }}
+          path: .build/installer/CashewnutSetup-*.exe
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.RELEASE_VERSION }}
+          name: Cashewnut v${{ steps.version.outputs.RELEASE_VERSION }}
+          body: |
+            ## Cashewnut v${{ steps.version.outputs.RELEASE_VERSION }}
+
+            ### Installation
+            1. Download `CashewnutSetup-${{ steps.version.outputs.RELEASE_VERSION }}.exe` below
+            2. Run the installer
+            3. Follow the setup wizard
+
+            ### What's included
+            - Windows x64 installer
+            - Desktop shortcut (optional)
+            - PATH integration (optional)
+            - File associations (optional)
+            - URL protocol handler (`cashewnut://`)
+
+            Built from commit ${{ github.sha }}
+          draft: false
+          prerelease: false
+          files: .build/installer/CashewnutSetup-*.exe
+          generate_release_notes: true
